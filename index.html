@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>AI围棋识别 - 狙击校验版</title>
+    <style>
+        body { font-family: 'Microsoft YaHei', sans-serif; background: #1e1e2e; color: #cdd6f4; padding: 20px; margin: 0; overflow-x: hidden;}
+        #mainContainer { margin: 0 auto; transition: all 0.5s ease; }
+        
+        .mode-calibrate { display: block; max-width: 1000px; }
+        .mode-calibrate .right-panel { display: none; }
+        .mode-calibrate .video-box video { max-height: 75vh; } 
+        
+        .mode-process { display: flex; gap: 25px; max-width: 1400px; }
+        .mode-process .left-panel { flex: 1; max-width: 40%; }
+        .mode-process .right-panel { display: flex; width: 60%; flex-direction: column; gap: 15px; animation: fadeIn 0.5s ease forwards;}
+        .mode-process .video-box video { max-height: 35vh; } 
+        
+        @keyframes fadeIn { from { opacity: 0; transform: translateX(20px); } to { opacity: 1; transform: translateX(0); } }
+
+        .panel { background: #313244; padding: 25px; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
+        
+        .video-box { position: relative; margin: 15px 0; background: #11111b; border-radius: 8px; overflow: hidden; display: flex; justify-content: center; align-items: center;}
+        video { display: block; max-width: 100%; object-fit: contain; transition: all 0.5s ease;}
+        
+        canvas { position: absolute; cursor: crosshair; }
+
+        /* 放大镜画布样式 */
+        #magnifierCanvas {
+            position: absolute;
+            width: 160px;
+            height: 160px;
+            border: 3px solid #f38ba8; /* 狙击模式换成具有攻击性的红色边框 */
+            border-radius: 50%;
+            pointer-events: none; /* 让鼠标穿透，不影响点击 */
+            display: none;
+            z-index: 10;
+            box-shadow: 0 0 25px rgba(243, 139, 168, 0.5);
+            background-color: #11111b;
+        }
+        
+        #liveView { width: 100%; aspect-ratio: 1/1; background: #11111b; border: 2px solid #89b4fa; border-radius: 8px; object-fit: contain;}
+        
+        .log-box { flex: 1; background: #181825; padding: 15px; border-radius: 8px; overflow-y: auto; font-family: monospace; height: 350px;}
+        .log-move { color: #a6e3a1; margin: 6px 0; border-bottom: 1px dashed #45475a; padding-bottom: 6px; font-size: 15px;}
+        .log-sys { color: #f9e2af; margin: 6px 0;}
+        
+        .btn-group { display: flex; gap: 15px; margin-top: 15px; }
+        button { flex: 1; padding: 14px 24px; font-size: 16px; font-weight: bold; cursor: pointer; border: none; border-radius: 8px; transition: 0.2s; color: #11111b;}
+        
+        #startBtn { background: #89b4fa; }
+        #startBtn:disabled { background: #585b70; cursor: not-allowed; color: #a6adc8;}
+        #startBtn:hover:not(:disabled) { background: #b4befe; }
+        #resetBtn { background: #f38ba8; display: none; }
+        #resetBtn:hover { background: #eba0ac; }
+
+        input[type="file"] { margin-bottom: 10px; color: #cdd6f4; font-size: 16px; }
+        h2 { margin-top: 0; color: #89dceb; }
+        #statusMsg { font-size: 16px; margin-top: 10px; font-weight: bold;}
+    </style>
+</head>
+<body>
+
+    <div id="mainContainer" class="mode-calibrate">
+        <div class="panel left-panel">
+            <h2>1. 视频配置与精细校准</h2>
+            <input type="file" id="videoUpload" accept="video/*">
+            <div id="statusMsg" style="color: #f38ba8;">请先上传视频文件。</div>
+            
+            <div class="video-box">
+                <video id="videoPlayer" controls></video>
+                <canvas id="overlayCanvas"></canvas>
+                <canvas id="magnifierCanvas" width="160" height="160"></canvas>
+            </div>
+
+            <div class="btn-group">
+                <button id="resetBtn">🔄 重新选点</button>
+                <button id="startBtn" disabled>▶ 锁定选点并开始识别</button>
+            </div>
+        </div>
+
+        <div class="panel right-panel">
+            <h2>2. OpenCV 视觉分析监视器</h2>
+            <img id="liveView" src="" alt="等待视频流...">
+            <div class="log-box" id="logBox">
+                <div class="log-sys">系统就绪，等待任务...</div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const video = document.getElementById('videoPlayer');
+        const canvas = document.getElementById('overlayCanvas');
+        const ctx = canvas.getContext('2d');
+        
+        const magCanvas = document.getElementById('magnifierCanvas');
+        const magCtx = magCanvas.getContext('2d');
+        const MAG_SIZE = 160; 
+        const MAG_ZOOM = 4; // 放大 4 倍
+
+        const startBtn = document.getElementById('startBtn');
+        const resetBtn = document.getElementById('resetBtn');
+        const statusMsg = document.getElementById('statusMsg');
+        const liveView = document.getElementById('liveView');
+        const logBox = document.getElementById('logBox');
+        const mainContainer = document.getElementById('mainContainer');
+
+        let corners = []; 
+        let videoFile = null;
+
+        // 【狙击模式核心变量】
+        let isPrecisionMode = false;
+        let vX = 0, vY = 0; // 虚拟狙击点坐标
+        let lastRealX = 0, lastRealY = 0; // 上一次物理鼠标的位置
+        const SENSITIVITY = 0.15; // 灵敏度降低为真实的 15%
+
+        function syncCanvasSize() {
+            const videoRatio = video.videoWidth / video.videoHeight;
+            const elementRatio = video.clientWidth / video.clientHeight;
+            
+            let actualWidth, actualHeight;
+            if (elementRatio > videoRatio) {
+                actualHeight = video.clientHeight;
+                actualWidth = actualHeight * videoRatio;
+            } else {
+                actualWidth = video.clientWidth;
+                actualHeight = actualWidth / videoRatio;
+            }
+            
+            canvas.width = actualWidth;
+            canvas.height = actualHeight;
+            canvas.style.width = actualWidth + 'px';
+            canvas.style.height = actualHeight + 'px';
+            canvas.style.left = '50%';
+            canvas.style.top = '50%';
+            canvas.style.transform = 'translate(-50%, -50%)';
+        }
+
+        document.getElementById('videoUpload').addEventListener('change', function(e) {
+            videoFile = e.target.files[0];
+            video.src = URL.createObjectURL(videoFile);
+            
+            video.onloadedmetadata = () => {
+                setTimeout(() => {
+                    syncCanvasSize();
+                    resetPoints();
+                    statusMsg.style.color = "#a6e3a1";
+                    statusMsg.innerText = "🔍 视频已适配。按【右键】开启低灵敏度狙击镜。";
+                }, 150);
+            };
+        });
+
+        window.addEventListener('resize', () => {
+            if (corners.length === 0 && videoFile) syncCanvasSize();
+        });
+
+        function resetPoints() {
+            corners = [];
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            startBtn.disabled = true;
+            resetBtn.style.display = 'none';
+            if(videoFile) statusMsg.innerText = "🔍 已重置。请重新点击棋盘。按【右键】开启狙击镜。";
+            
+            // 安全重置状态
+            isPrecisionMode = false;
+            canvas.style.cursor = 'crosshair';
+            magCanvas.style.display = 'none';
+        }
+
+        resetBtn.addEventListener('click', resetPoints);
+
+        // 【新增】监听右键，开启/关闭狙击模式
+        canvas.addEventListener('contextmenu', function(e) {
+            e.preventDefault(); // 屏蔽浏览器默认的右键菜单
+            if (corners.length >= 4 || !videoFile) return;
+
+            isPrecisionMode = !isPrecisionMode; // 切换状态
+
+            if (isPrecisionMode) {
+                // 开启狙击
+                canvas.style.cursor = 'none'; // 隐藏真实鼠标
+                magCanvas.style.display = 'block';
+                
+                // 将虚拟准星同步到当前真实鼠标位置
+                const rect = canvas.getBoundingClientRect();
+                vX = e.clientX - rect.left;
+                vY = e.clientY - rect.top;
+                lastRealX = vX;
+                lastRealY = vY;
+                
+                updateMagnifier();
+                statusMsg.innerText = "🎯 狙击模式已开启（极低灵敏度）。左键射击，右键退出。";
+                statusMsg.style.color = "#f9e2af";
+            } else {
+                // 退出狙击
+                canvas.style.cursor = 'crosshair';
+                magCanvas.style.display = 'none';
+                statusMsg.innerText = `已选定 ${corners.length}/4 个角... (按右键继续狙击)`;
+                statusMsg.style.color = "#a6e3a1";
+            }
+        });
+
+        // 鼠标移动逻辑
+        canvas.addEventListener('mousemove', function(e) {
+            if (corners.length >= 4 || !videoFile) return;
+
+            const rect = canvas.getBoundingClientRect();
+            const realX = e.clientX - rect.left;
+            const realY = e.clientY - rect.top;
+
+            if (isPrecisionMode) {
+                // 核心解耦算法：计算鼠标移动的偏差值
+                const dx = realX - lastRealX;
+                const dy = realY - lastRealY;
+                
+                // 让虚拟准星以极慢的速度（15%）移动
+                vX += dx * SENSITIVITY;
+                vY += dy * SENSITIVITY;
+
+                // 限制虚拟准星不要飞出画布边缘
+                vX = Math.max(0, Math.min(canvas.width, vX));
+                vY = Math.max(0, Math.min(canvas.height, vY));
+
+                lastRealX = realX;
+                lastRealY = realY;
+
+                updateMagnifier();
+            }
+        });
+
+        // 鼠标移出画布自动关闭狙击镜，防止状态卡死
+        canvas.addEventListener('mouseout', () => {
+            if (isPrecisionMode) {
+                isPrecisionMode = false;
+                canvas.style.cursor = 'crosshair';
+                magCanvas.style.display = 'none';
+                statusMsg.innerText = `鼠标移出，狙击模式已关闭。`;
+                statusMsg.style.color = "#a6e3a1";
+            }
+        });
+
+        function updateMagnifier() {
+            // 让放大镜跟随【虚拟准星 vX, vY】，并向右上角偏移防止遮挡
+            magCanvas.style.left = `calc(50% - ${canvas.width/2}px + ${vX + 20}px)`;
+            magCanvas.style.top = `calc(50% - ${canvas.height/2}px + ${vY - 80}px)`;
+
+            const scaleX = video.videoWidth / canvas.width;
+            const scaleY = video.videoHeight / canvas.height;
+            const vidX = vX * scaleX;
+            const vidY = vY * scaleY;
+
+            magCtx.clearRect(0, 0, MAG_SIZE, MAG_SIZE);
+            const sWidth = MAG_SIZE / MAG_ZOOM;
+            const sHeight = MAG_SIZE / MAG_ZOOM;
+            
+            magCtx.drawImage(
+                video,
+                vidX - sWidth/2, vidY - sHeight/2, sWidth, sHeight,
+                0, 0, MAG_SIZE, MAG_SIZE
+            );
+
+            // 画红十字准星
+            magCtx.strokeStyle = '#f38ba8';
+            magCtx.lineWidth = 2;
+            magCtx.beginPath();
+            magCtx.moveTo(MAG_SIZE/2, MAG_SIZE/2 - 10);
+            magCtx.lineTo(MAG_SIZE/2, MAG_SIZE/2 + 10);
+            magCtx.moveTo(MAG_SIZE/2 - 10, MAG_SIZE/2);
+            magCtx.lineTo(MAG_SIZE/2 + 10, MAG_SIZE/2);
+            magCtx.stroke();
+        }
+
+        canvas.addEventListener('click', function(e) {
+            if (corners.length >= 4) return; 
+            
+            let clickX, clickY;
+
+            // 根据是否开启了狙击模式，决定落点使用哪个坐标
+            if (isPrecisionMode) {
+                clickX = vX; // 使用降速后的虚拟坐标
+                clickY = vY;
+            } else {
+                const rect = canvas.getBoundingClientRect();
+                clickX = e.clientX - rect.left; // 盲点，使用真实坐标
+                clickY = e.clientY - rect.top;
+            }
+
+            const scaleX = video.videoWidth / canvas.width;
+            const scaleY = video.videoHeight / canvas.height;
+            corners.push([clickX * scaleX, clickY * scaleY]);
+
+            ctx.beginPath();
+            ctx.arc(clickX, clickY, 6, 0, 2 * Math.PI);
+            ctx.fillStyle = '#f38ba8';
+            ctx.fill();
+            
+            ctx.strokeStyle = '#f38ba8';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(clickX - 10, clickY - 10, 20, 20);
+
+            resetBtn.style.display = 'block';
+
+            if (corners.length === 4) {
+                statusMsg.innerText = "🎯 4个角已锁定！点击下方按钮进入对照模式。";
+                statusMsg.style.color = "#89dceb";
+                startBtn.disabled = false;
+                
+                // 选完后自动收起狙击枪
+                isPrecisionMode = false;
+                canvas.style.cursor = 'crosshair';
+                magCanvas.style.display = 'none';
+            } else {
+                statusMsg.innerText = `已选定 ${corners.length}/4 个角... (按右键继续狙击)`;
+                statusMsg.style.color = "#a6e3a1";
+            }
+        });
+
+        startBtn.addEventListener('click', async function() {
+            mainContainer.className = 'mode-process';
+            canvas.style.display = 'none'; 
+            resetBtn.style.display = 'none';
+            startBtn.disabled = true;
+            statusMsg.innerText = "🚀 正在通过流媒体通道识别...";
+            
+            logBox.innerHTML = "<div class='log-sys'>[系统] 布局切换完成，开始以 1.5 倍速展现思考过程...</div>";
+
+            const formData = new FormData();
+            formData.append("video", videoFile);
+            formData.append("corners", JSON.stringify(corners));
+
+            try {
+                // 注意这里是你之前的局域网 IP
+                const response = await fetch("http://172.30.12.67:8003/api/recognize", {
+                    method: "POST",
+                    body: formData
+                });
+                
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder("utf-8");
+                let buffer = "";
+                
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop(); 
+                    
+                    for (const line of lines) {
+                        if (!line.trim()) continue;
+                        const data = JSON.parse(line);
+                        
+                        if (data.image) {
+                            liveView.src = "data:image/jpeg;base64," + data.image;
+                        }
+                        
+                        if (data.new_move) {
+                            const { r, c, color } = data.new_move;
+                            const pStr = color === 1 ? "黑棋 ⏺" : "白棋 ⚪";
+                            const colChar = String.fromCharCode(65 + c + (c >= 8 ? 1 : 0));
+                            const rowStr = 19 - r;
+                            logBox.innerHTML += `<div class='log-move'>[第 ${data.moves_count} 手] ${pStr} 落子于 ${colChar}${rowStr}</div>`;
+                            logBox.scrollTop = logBox.scrollHeight;
+                        }
+                        
+                        if (data.status === "success") {
+                            logBox.innerHTML += `<div class='log-sys'>[系统] 🎉 识别完毕！自动下载棋谱。</div>`;
+                            statusMsg.innerText = "✅ 识别完成！";
+                            const blob = new Blob([data.sgf], {type: "text/plain"});
+                            const a = document.createElement('a');
+                            a.href = URL.createObjectURL(blob);
+                            a.download = "vision_record.sgf";
+                            a.click();
+                        } else if (data.status === "error") {
+                            logBox.innerHTML += `<div class='log-sys' style='color:#f38ba8'>[系统提示] ${data.message}</div>`;
+                            statusMsg.innerText = "完成，但有异常提示。";
+                        }
+                    }
+                }
+            } catch (err) {
+                console.error(err);
+                logBox.innerHTML += `<div class='log-sys' style='color:#f38ba8'>[错误] 网络断开连接！请确认 Python 服务已启动。</div>`;
+            }
+        });
+    </script>
+</body>
+</html>
